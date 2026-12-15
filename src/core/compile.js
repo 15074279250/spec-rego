@@ -43,7 +43,19 @@ export function compileProgram(modules, query) {
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      // A review that replaces the error with nothing but declared-but-unused variables does not end the
+      // asking: OPA reports those only after recursion, so a later review may still put its errors first.
+      let current = error;
+      let suppressed = false;
+      for (const review of reviews) {
+        try {
+          if (review(name, current, program) === true) { suppressed = true; break; }
+        } catch (thrown) {
+          if (!thrown?.errors?.every((e) => /^declared var .+ unused$/.test(e.message))) throw thrown;
+          current = thrown;
+        }
+      }
+      if (!suppressed) throw current;
     }
   }
   for (const finish of finishers) finish(program);
