@@ -1,0 +1,45 @@
+// L022-some: `some x, y` declared locals and their scope (DESIGN.md "Leaves").
+// Expected outcomes are OPA v1.23.0's.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { rego } from '../src/index.js';
+
+const bindings = (query, extra = {}) => JSON.parse(rego({ query, ...extra }))
+  .map((row) => JSON.stringify(row.bindings ?? {}));
+
+test('declared locals bind through later literals', () => {
+  assert.deepEqual(bindings('some x; x = 1'), ['{"x":1}']);
+  assert.deepEqual(bindings('some x, y, z; x = 1; y = 2; z = 3'), ['{"x":1,"y":2,"z":3}']);
+  assert.deepEqual(bindings('some x; x == input.foos[x]', { input: '{"foos":[2,1,0]}' }), ['{"x":1}']);
+  assert.deepEqual(bindings('some x; x == input.foos[x]', { input: '{"foos":["foo"]}' }), []);
+});
+
+test('some in with patterns, handed to L024', () => {
+  assert.deepEqual(bindings('some {"a": x} in [{"a": 1}, {"b": 2}]'), ['{"x":1}']);
+  assert.deepEqual(bindings('some "a", x in {"a": 1}'), ['{"x":1}']);
+  assert.deepEqual(bindings('some k, v in {"a": 1}'), ['{"k":"a","v":1}']);
+});
+
+test('a declared name shadows the outer one', () => {
+  assert.deepEqual(bindings('x := 1; [y | some x; x = 2; y = x] = z'), ['{"x":1,"z":[2]}']);
+});
+
+test('in rules, the head sees the declared local', () => {
+  const modules = ['package test\n\np := x if {\n\tsome x\n\tx = 1\n}\n'];
+  assert.deepEqual(bindings('data.test.p = x', { modules }), ['{"x":1}']);
+});
+
+test('declaration errors', () => {
+  assert.throws(() => rego({ query: 'some x; true' }), /declared var x unused/);
+  assert.throws(() => rego({ query: 'some x; some x; x = 1' }), /var x declared above/);
+  assert.throws(() => rego({ query: 'some x, x; x = 1' }), /var x declared above/);
+  assert.throws(() => rego({ query: 'some x; x := 1' }), /var x declared above/);
+  assert.throws(() => rego({ query: 'x := 1; some x; x = 1' }), /var x assigned above/);
+});
+
+test('only variables may be declared', () => {
+  for (const query of ['some 1', 'some "x"', 'some [x]', 'some f(x)', 'some a.b', 'some x,']) {
+    assert.throws(() => rego({ query }), (err) => err.code === 'rego_parse_error', query);
+  }
+});
