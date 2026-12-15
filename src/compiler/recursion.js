@@ -47,11 +47,18 @@ function pathText(path) {
 
 const segmentKey = (seg) => ('value' in seg ? `=${JSON.stringify(seg.value?.text ?? seg.value)}` : `?${seg.name}`);
 
+// Whether two constant segments are the same segment: numbers by their text, as OPA's graph compares
+// ref segments (`p[1.0]` does not read `p[1]`), other constants by value.
+function sameSegment(a, b) {
+  if (a?.text !== undefined || b?.text !== undefined) return a?.text === b?.text;
+  return equal(a, b);
+}
+
 // Whether the paths `a` and `b` may meet: every pair of segments they share is compatible.
 function mayMeet(a, b) {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i += 1) {
-    if ('value' in a[i] && 'value' in b[i] && !equal(a[i].value, b[i].value)) return false;
+    if ('value' in a[i] && 'value' in b[i] && !sameSegment(a[i].value, b[i].value)) return false;
   }
   return true;
 }
@@ -138,14 +145,51 @@ defineStage('recursion', checkRecursion);
 // The seed's `modules` stage carries a reduced recursion check (the first short cycle only) for the heads before
 // this leaf lands. With this stage registered it stands aside, so the stages OPA runs before recursion report
 // first and this stage reports every recursive rule.
+// The names a body declares with `some` or `every`, as written.
+function declaredNames(roots) {
+  const names = new Set();
+  walk(roots, (node) => {
+    if (node.kind === 'Some') for (const v of node.vars) names.add(v.name);
+    if (node.kind === 'Every') {
+      for (const t of [node.key, node.value]) if (t?.kind === 'Var') names.add(t.name);
+    }
+  });
+  return names;
+}
+
+// Whether a call of the function `name` stands in `roots`.
+function callsFunction(roots, name) {
+  let found = false;
+  walk(roots, (node) => {
+    if (node.kind === 'Call' && node.fn?.text === name) found = true;
+    return !found;
+  });
+  return found;
+}
+
 onStageError((stage, error, program) => {
   if (stage === 'modules' && error?.code === CODES.recursion) return true;
+  // OPA compiles the modules, recursion included, before it judges the query: an undefined function the
+  // query alone calls does not preempt a recursive rule.
+  const undef = /^undefined function (.+)$/.exec(error?.message ?? '');
+  if ((stage === 'functions' || stage === 'modules') && undef !== null && callsFunction(program.query, undef[1])
+    && !callsFunction(program.modules, undef[1])) {
+    const errors = recursionErrors(program);
+    if (errors.length > 0) throw compileErrors(errors);
+  }
   // OPA reports a declared-but-unused variable only after recursion, and together with it: when the
   // declarations stage fails with nothing else, recursion's errors go first, both in one report.
   const unusedOnly = error?.errors?.every((e) => /^declared var .+ unused$/.test(e.message));
   if ((stage === 'declarations' || stage === 'locals') && unusedOnly) {
     const errors = recursionErrors(program);
-    if (errors.length > 0) throw compileErrors([...errors, ...error.errors]);
+    if (errors.length > 0) {
+      // An unused declaration of the query alone is not reported with the modules' recursion: it stands
+      // aside and this stage reports the recursion alone. A module's is reported together with it.
+      const inModules = declaredNames(program.modules);
+      const named = error.errors.map((e) => /^declared var (.+) unused$/.exec(e.message)[1]);
+      if (!named.some((name) => inModules.has(name))) return true;
+      throw compileErrors([...errors, ...error.errors]);
+    }
   }
   return false;
 });
