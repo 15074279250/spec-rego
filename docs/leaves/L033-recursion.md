@@ -11,3 +11,11 @@ The seed's `modules` stage carries a reduced recursion check (the first short cy
 registered it stands aside, so the stages OPA runs before recursion report first. A declared-but-unused variable
 is reported by OPA only after recursion and together with it, so that refusal is combined with this stage's
 errors instead of ending the compile before it.
+
+A cycle that only closes through a variable term of a ref -- one bound where the ref stands, so it
+may or may not select the rule -- is reported as `may be recursive`, with the ref and the values its
+terms need (`data.test[k] refers to data.test.p if k is "p"`), and where a term's value comes from
+when that is known. A variable still unbound at the ref enumerates like a wildcard and selects
+outright, as does one narrowed by an earlier binding to the rule's segment; narrowed away from it,
+the ref does not depend on the rule at all. Each definition, and each else branch, is a node of its
+own, so two definitions of one rule are reported separately.

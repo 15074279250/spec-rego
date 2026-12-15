@@ -80,3 +80,27 @@ test('a declared-but-unused variable is reported after recursion, together with 
     ['rego_compile_error', 'declared var x unused'],
   ]);
 });
+
+test('a cycle through a bound variable term is only possible, with its cause', () => {
+  expectErrors(['package test\np := data.test[k]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p")'),
+  ]);
+  expectErrors(['package test\np := data[k][j]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data[k][j] refers to data.test.p if k is "test" and j is "p")'),
+  ]);
+  expectErrors(['package test\np(k) := data.test[k]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p" (k is an argument of data.test.p))'),
+  ]);
+  // An unbound variable enumerates, and a variable narrowed to the rule selects it outright.
+  expectErrors(['package test\np if { data.test[k] }'], [
+    recursive('rule data.test.p is recursive: data.test.p -> data.test.p'),
+  ]);
+  expectErrors(['package test\np := data.test[k] if { k := "p" }'], [
+    recursive('rule data.test.p is recursive: data.test.p -> data.test.p'),
+  ]);
+  const rows = JSON.parse(rego({
+    modules: ['package test\np := data.test[k] if { k := "q" }\nq := 1'],
+    query: 'data.test.p',
+  }));
+  assert.equal(rows[0].expressions[0].value, 1);
+});
