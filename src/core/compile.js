@@ -51,7 +51,18 @@ export function compileProgram(modules, query) {
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      // A review may refuse with an error of its own; the reviews after it are asked
+      // about that error in turn, as they are about the stage's.
+      let refused = error;
+      let answered = false;
+      for (const review of reviews) {
+        try {
+          if (review(name, refused, program) === true) { answered = true; break; }
+        } catch (next) {
+          refused = next;
+        }
+      }
+      if (!answered) throw refused;
     }
   }
   for (const finish of finishers) finish(program);

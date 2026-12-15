@@ -12,8 +12,9 @@
 // the AST's `vars` of Var terms.
 
 import { walk } from '../core/ast-walk.js';
-import { afterStages, beforeStages } from '../core/compile.js';
-import { evaluate, intercept } from '../core/eval.js';
+import { afterStages, beforeStages, onStageError } from '../core/compile.js';
+import { compileErrors } from '../core/errors.js';
+import { evaluate, intercept, match } from '../core/eval.js';
 import { compare } from '../core/value.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 import { INFIX, ROOT_DOCUMENTS } from '../core/syntax.js';
@@ -63,37 +64,57 @@ defineNode('Some', evalSome);
 intercept('literal', 'Some', (literal, env) => evalSome(literal, env));
 
 // A declaration of a root document (`some input`, `some data`) shadows the document from
-// there on: a bare mention after it is the local variable, in the query and in a rule
-// alike, and a rule's head sees it too. The stages have judged the program by then, so
-// this last rewrite only turns those bare refs into the variable they now name. A query's
+// there on: a mention after it is the local variable, bare or heading a ref (`input.x`),
+// in the query and in a rule alike, and a rule's head sees it too. The core keeps a local
+// by its source name and reads a variable named `input` or `data` as the document (the
+// safety stage exempts it, the recursion stage follows it), so the declared root and its
+// mentions carry a fresh name while the stages judge the program, and their own name again
+// once every stage has passed, which is what bindings and messages show. A query's
 // declaration is no expression of the result either (OPA reports none for it), so the
 // query keeps only its other literals.
-const bareRoot = (node, roots) => node?.kind === 'Ref' && node.path.length === 0
-  && roots.has(node.head.name);
+const FRESH = { input: '$some$input', data: '$some$data' };
+const ORIGINAL = { '$some$input': 'input', '$some$data': 'data' };
 
-function readRoots(node, roots) {
-  if (roots.size === 0 || node === null || typeof node !== 'object') return;
-  for (const [field, value] of Object.entries(node)) {
-    if (field === 'with') continue;
-    const swap = (item) => (bareRoot(item, roots)
-      ? { kind: 'Var', name: item.head.name, text: item.text } : item);
-    node[field] = Array.isArray(value)
-      ? value.map((item) => (Array.isArray(item) ? item.map(swap) : swap(item)))
-      : swap(value);
+// `node` with every mention of a root in `declared` (a Map of root name to fresh name)
+// read as the variable: a bare root becomes the variable, a ref headed by one keeps its
+// path under the variable. A nested body inherits the declaration and may add its own.
+function readRoots(node, declared) {
+  if (Array.isArray(node)) return node.map((item) => readRoots(item, declared));
+  if (node === null || typeof node !== 'object' || typeof node.kind !== 'string') return node;
+  if (node.kind === 'Ref' && declared.has(node.head.name)) {
+    const fresh = declared.get(node.head.name);
+    if (node.path.length === 0) return { kind: 'Var', name: fresh, text: node.text };
+    node.head = { ...node.head, name: fresh };
+    node.path = node.path.map((seg) => readRoots(seg, declared));
+    return node;
   }
-  walk([node], (inner) => {
-    if (inner !== node) readRoots(inner, roots);
-    return undefined;
-  });
+  if (Array.isArray(node.body)) {
+    if (node.domain) node.domain = readRoots(node.domain, declared);
+    const inner = scanBody(node.body, new Map(declared));
+    for (const field of ['term', 'key', 'value']) {
+      if (node[field]) node[field] = readRoots(node[field], inner);
+    }
+    return node;
+  }
+  for (const [field, value] of Object.entries(node)) {
+    if (field === 'with') {
+      for (const modifier of value) modifier.value = readRoots(modifier.value, declared);
+    } else if (field !== 'target') node[field] = readRoots(value, declared);
+  }
+  return node;
 }
 
-function scanBody(body, roots) {
-  const declared = new Set(roots);
-  for (const literal of body) {
-    readRoots(literal, declared);
+function scanBody(body, declared) {
+  for (let i = 0; i < body.length; i++) {
+    const literal = body[i];
     if (literal.kind === 'Some') {
-      for (const v of literal.vars) if (ROOT_DOCUMENTS.includes(v.name)) declared.add(v.name);
-    }
+      for (const v of literal.vars) {
+        if (ROOT_DOCUMENTS.includes(v.name)) {
+          declared.set(v.name, FRESH[v.name]);
+          v.name = FRESH[v.name];
+        }
+      }
+    } else body[i] = readRoots(literal, declared);
   }
   return declared;
 }
@@ -102,17 +123,30 @@ beforeStages((program) => {
   for (const module of program.modules) {
     for (const rule of module.rules) {
       for (let link = rule; link; link = link.else) {
-        const declared = scanBody(link.body, new Set());
-        for (const term of [link.key, link.value, ...(link.ref?.path ?? [])]) {
-          if (term) readRoots(term, declared);
-        }
+        const declared = scanBody(link.body, new Map());
+        if (link.key) link.key = readRoots(link.key, declared);
+        if (link.value) link.value = readRoots(link.value, declared);
+        link.ref.path = link.ref.path.map((seg) => readRoots(seg, declared));
       }
     }
   }
-  scanBody(program.query, new Set());
+  scanBody(program.query, new Map());
+});
+
+// A stage's refusal names the fresh name; OPA's message names the root it stands for.
+onStageError((name, error) => {
+  const errors = error?.errors ?? [];
+  if (!errors.some((e) => e.message.includes('$some$'))) return false;
+  throw compileErrors(errors.map((e) => ({
+    code: e.code,
+    message: e.message.replaceAll('$some$input', 'input').replaceAll('$some$data', 'data'),
+  })));
 });
 
 afterStages((program) => {
+  walk([program.query, ...program.modules], (node) => {
+    if (node.kind === 'Var' && ORIGINAL[node.name]) node.name = ORIGINAL[node.name];
+  });
   program.query = program.query.filter((literal) => literal.kind !== 'Some');
 });
 
@@ -174,7 +208,21 @@ function* evalComparison(call, env, order) {
   }
 }
 
+// Unification against a term mentioning the variable through a ref (`some x;
+// x = input.a[x + 0]`) likewise: the ref side evaluated first binds it.
 intercept('literal', 'Expr', (literal, env, next) => {
+  const call = literal.term;
+  if (call.kind === 'Call' && call.target?.kind === 'builtin' && call.target.name === 'eq'
+    && call.args.length === 2) {
+    const [a, b] = call.args;
+    const [variable, other] = a.kind === 'Var' && !env.isBound(a.name) && refBinds(b, a.name)
+      ? [a, b] : b.kind === 'Var' && !env.isBound(b.name) && refBinds(a, b.name) ? [b, a] : [null, null];
+    if (variable !== null) {
+      return (function* unified() {
+        for (const [value, e] of evaluate(other, env)) yield* match(variable, value, e);
+      })();
+    }
+  }
   const order = literal.term.kind === 'Call' ? selfRef(literal.term, env) : null;
   if (order === null) return next();
   return (function* holds() {

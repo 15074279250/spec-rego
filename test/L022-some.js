@@ -63,4 +63,15 @@ test('a declaration is no query expression, and root documents may be declared',
     (err) => err.code === 'rego_parse_error');
   assert.deepEqual(bindings('some x; x < input.a[x]', { input: '{"a":[2,1,0]}' }), ['{"x":0}']);
   assert.deepEqual(bindings('some x; input.a[x] < x', { input: '{"a":[2,1,0]}' }), ['{"x":2}']);
+  // A declared root is the variable even unbound, heading a ref, or in a rule's head:
+  // the document it shadows is not read, and no recursion is seen through it.
+  assert.throws(() => rego({ query: 'some input; input.x = 1', input: '{"x":5}' }),
+    /var input is unsafe/);
+  assert.throws(() => rego({ query: 'some data; count(data) = x' }), /var data is unsafe/);
+  assert.throws(() => rego({ query: 'some input; input := 1' }), /var input declared above/);
+  assert.deepEqual(bindings('some input; input = {"x": 1}; input.x = y'),
+    ['{"input":{"x":1},"y":1}']);
+  assert.deepEqual(bindings('[y | some input; input = 2; y = input] = z'), ['{"z":[2]}']);
+  const head = ['package test\n\np := data if {\n\tsome data\n\tdata = 7\n}\n'];
+  assert.deepEqual(bindings('data.test.p = x', { modules: head }), ['{"x":7}']);
 });
