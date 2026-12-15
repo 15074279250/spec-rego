@@ -50,3 +50,17 @@ test('only variables may be declared', () => {
     assert.throws(() => rego({ query }), (err) => err.code === 'rego_parse_error', query);
   }
 });
+
+test('a declaration is no query expression, and root documents may be declared', () => {
+  assert.equal(rego({ query: 'some x; x = 1' }),
+    '[{"bindings":{"x":1},"expressions":[{"text":"x = 1","value":true}]}]');
+  assert.deepEqual(bindings('some input; input = 1'), ['{"input":1}']);
+  assert.deepEqual(bindings('some data; data = 1'), ['{"data":1}']);
+  const modules = ['package test\n\np := 1 if {\n\tsome input\n\tinput = 2\n}\n'];
+  assert.deepEqual(bindings('data.test.p', { modules }), ['{}']);
+  assert.throws(() => rego({ query: 'some (x); x = 1' }), (err) => err.code === 'rego_parse_error');
+  assert.throws(() => rego({ query: 'some x with input as {}; x = 1' }),
+    (err) => err.code === 'rego_parse_error');
+  assert.deepEqual(bindings('some x; x < input.a[x]', { input: '{"a":[2,1,0]}' }), ['{"x":0}']);
+  assert.deepEqual(bindings('some x; input.a[x] < x', { input: '{"a":[2,1,0]}' }), ['{"x":2}']);
+});

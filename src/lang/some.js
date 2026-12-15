@@ -12,6 +12,7 @@
 // the AST's `vars` of Var terms.
 
 import { walk } from '../core/ast-walk.js';
+import { afterStages, beforeStages } from '../core/compile.js';
 import { evaluate, intercept } from '../core/eval.js';
 import { compare } from '../core/value.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
@@ -23,6 +24,7 @@ const POWER = INFIX.in.power + 1;
 // The variable `term` declares, or null when it declares none: a Var, or a bare root
 // document (`input`, `data`) read as the variable of that name.
 function asVariable(term) {
+  if (term.text.startsWith('(')) return null;
   if (term.kind === 'Var') return term;
   if (term.kind === 'Ref' && term.path.length === 0 && ROOT_DOCUMENTS.includes(term.head.name)) {
     return { kind: 'Var', name: term.head.name, text: term.text };
@@ -31,15 +33,22 @@ function asVariable(term) {
 }
 
 function parseSome(p, token) {
-  const terms = [p.parseTerm(POWER)];
+  const parenthesised = [];
+  const read = () => {
+    parenthesised.push(p.at('('));
+    return p.parseTerm(POWER);
+  };
+  const terms = [read()];
   if (p.at('in')) return syntaxOf('literal', 'some in')(p, token, terms.map((t) => asVariable(t) ?? t));
   if (p.accept(',')) {
-    terms.push(p.parseTerm(POWER));
+    terms.push(read());
     if (p.at('in')) return syntaxOf('literal', 'some in')(p, token, terms.map((t) => asVariable(t) ?? t));
-    while (p.accept(',')) terms.push(p.parseTerm(POWER));
+    while (p.accept(',')) terms.push(read());
   }
+  if (parenthesised.includes(true)) p.fail('expected variable after "some"');
   const vars = terms.map(asVariable);
   if (vars.includes(null)) p.fail('expected variable after "some"');
+  if (p.at('with')) p.fail('unexpected with keyword');
   return { kind: 'Some', text: p.text(token), vars, negated: false, with: [] };
 }
 
@@ -52,6 +61,60 @@ defineNode('Some', evalSome);
 
 // The core this leaf lands over answers Some literals itself; this stands in front of it.
 intercept('literal', 'Some', (literal, env) => evalSome(literal, env));
+
+// A declaration of a root document (`some input`, `some data`) shadows the document from
+// there on: a bare mention after it is the local variable, in the query and in a rule
+// alike, and a rule's head sees it too. The stages have judged the program by then, so
+// this last rewrite only turns those bare refs into the variable they now name. A query's
+// declaration is no expression of the result either (OPA reports none for it), so the
+// query keeps only its other literals.
+const bareRoot = (node, roots) => node?.kind === 'Ref' && node.path.length === 0
+  && roots.has(node.head.name);
+
+function readRoots(node, roots) {
+  if (roots.size === 0 || node === null || typeof node !== 'object') return;
+  for (const [field, value] of Object.entries(node)) {
+    if (field === 'with') continue;
+    const swap = (item) => (bareRoot(item, roots)
+      ? { kind: 'Var', name: item.head.name, text: item.text } : item);
+    node[field] = Array.isArray(value)
+      ? value.map((item) => (Array.isArray(item) ? item.map(swap) : swap(item)))
+      : swap(value);
+  }
+  walk([node], (inner) => {
+    if (inner !== node) readRoots(inner, roots);
+    return undefined;
+  });
+}
+
+function scanBody(body, roots) {
+  const declared = new Set(roots);
+  for (const literal of body) {
+    readRoots(literal, declared);
+    if (literal.kind === 'Some') {
+      for (const v of literal.vars) if (ROOT_DOCUMENTS.includes(v.name)) declared.add(v.name);
+    }
+  }
+  return declared;
+}
+
+beforeStages((program) => {
+  for (const module of program.modules) {
+    for (const rule of module.rules) {
+      for (let link = rule; link; link = link.else) {
+        const declared = scanBody(link.body, new Set());
+        for (const term of [link.key, link.value, ...(link.ref?.path ?? [])]) {
+          if (term) readRoots(term, declared);
+        }
+      }
+    }
+  }
+  scanBody(program.query, new Set());
+});
+
+afterStages((program) => {
+  program.query = program.query.filter((literal) => literal.kind !== 'Some');
+});
 
 // A comparison against a ref that mentions the declared variable itself
 // (`some foo; foo == input.foos[foo]`): OPA's safety makes foo safe through the ref, and
@@ -105,7 +168,7 @@ function* evalComparison(call, env, order) {
   const [first, second, flip] = order;
   for (const [v1, e1] of evaluate(first, env)) {
     for (const [v2, e2] of evaluate(second, e1)) {
-      const sign = flip ? compare(v2, v1) : compare(v1, v2);
+      const sign = flip ? compare(v1, v2) : compare(v2, v1);
       yield [COMPARISONS[call.target.name](sign), e2];
     }
   }
