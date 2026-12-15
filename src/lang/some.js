@@ -56,8 +56,12 @@ intercept('literal', 'Some', (literal, env) => evalSome(literal, env));
 // A comparison against a ref that mentions the declared variable itself
 // (`some foo; foo == input.foos[foo]`): OPA's safety makes foo safe through the ref, and
 // evaluating the ref binds it, so the comparison holds for the index whose value it is.
-// The evaluator core reads the bare variable first and finds it unbound, so a comparison
-// with an unbound variable inside one side is answered here, that side evaluated first.
+// The evaluator core reads the bare variable first and finds it unbound, so this one
+// shape -- a bare unbound variable on one side, a ref mentioning it on the other -- is
+// answered here, the ref side evaluated first. Every other comparison is the core's:
+// intercepting more (any compound term with an unbound variable) swallows the false
+// value of a comparison used as a term (`y := input.a[x] < 0` binds y to false, it is
+// not undefined) and reorders evaluation the core already gets right.
 const COMPARISONS = {
   equal: (sign) => sign === 0,
   neq: (sign) => sign !== 0,
@@ -67,40 +71,57 @@ const COMPARISONS = {
   gte: (sign) => sign >= 0,
 };
 
-function bindsThrough(term, env) {
-  if (term.kind === 'Var') return false;
+const COMPREHENSIONS = new Set(['ArrayCompr', 'ObjectCompr', 'SetCompr']);
+
+// Whether `term` holds a ref whose path mentions variable `name` (outside a
+// comprehension, whose variables are its own), so evaluating it can bind `name`.
+function refBinds(term, name) {
   let found = false;
   walk([term], (node) => {
-    if (node.kind === 'Var' && !env.isBound(node.name)) found = true;
+    if (COMPREHENSIONS.has(node.kind)) return false;
+    if (node.kind === 'Ref') {
+      walk(node.path, (seg) => {
+        if (seg.kind === 'Var' && seg.name === name) found = true;
+      });
+    }
+    return undefined;
   });
   return found;
 }
 
-function* evalComparison(call, env) {
+// The [first, second, flip] evaluation order for a self-referential comparison, or null
+// when `call` is not one: a comparison builtin with a bare unbound variable on one side
+// and a ref mentioning that variable on the other.
+function selfRef(call, env) {
+  if (call.target?.kind !== 'builtin' || !Object.hasOwn(COMPARISONS, call.target.name)
+    || call.args.length !== 2) return null;
   const [a, b] = call.args;
-  const [first, second, flip] = bindsThrough(b, env) && !bindsThrough(a, env) ? [b, a, true] : [a, b, false];
+  if (a.kind === 'Var' && !env.isBound(a.name) && refBinds(b, a.name)) return [b, a, false];
+  if (b.kind === 'Var' && !env.isBound(b.name) && refBinds(a, b.name)) return [a, b, true];
+  return null;
+}
+
+function* evalComparison(call, env, order) {
+  const [first, second, flip] = order;
   for (const [v1, e1] of evaluate(first, env)) {
     for (const [v2, e2] of evaluate(second, e1)) {
       const sign = flip ? compare(v2, v1) : compare(v1, v2);
-      if (COMPARISONS[call.target.name](sign)) yield e2;
+      yield [COMPARISONS[call.target.name](sign), e2];
     }
   }
 }
 
 intercept('literal', 'Expr', (literal, env, next) => {
-  const { term } = literal;
-  const comparison = term.kind === 'Call' && term.target?.kind === 'builtin'
-    && Object.hasOwn(COMPARISONS, term.target.name) && term.args.length === 2;
-  if (!comparison || (!bindsThrough(term.args[0], env) && !bindsThrough(term.args[1], env))) return next();
-  return evalComparison(term, env);
+  const order = literal.term.kind === 'Call' ? selfRef(literal.term, env) : null;
+  if (order === null) return next();
+  return (function* holds() {
+    for (const [value, e] of evalComparison(literal.term, env, order)) if (value) yield e;
+  })();
 });
 
-// A query literal is read through its term, so the same comparison as a call.
+// A comparison as a term (a query literal, an assignment's value) keeps its boolean,
+// false included, under each env the ref side bound.
 intercept('node', 'Call', (call, env, next) => {
-  const comparison = call.target?.kind === 'builtin' && Object.hasOwn(COMPARISONS, call.target.name)
-    && call.args.length === 2;
-  if (!comparison || (!bindsThrough(call.args[0], env) && !bindsThrough(call.args[1], env))) return next();
-  return (function* compared() {
-    for (const e of evalComparison(call, env)) yield [true, e];
-  })();
+  const order = selfRef(call, env);
+  return order === null ? next() : evalComparison(call, env, order);
 });

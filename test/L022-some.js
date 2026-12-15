@@ -13,6 +13,13 @@ test('declared locals bind through later literals', () => {
   assert.deepEqual(bindings('some x, y, z; x = 1; y = 2; z = 3'), ['{"x":1,"y":2,"z":3}']);
   assert.deepEqual(bindings('some x; x == input.foos[x]', { input: '{"foos":[2,1,0]}' }), ['{"x":1}']);
   assert.deepEqual(bindings('some x; x == input.foos[x]', { input: '{"foos":["foo"]}' }), []);
+  // A comparison used as a term keeps its false value; it is not undefined.
+  assert.deepEqual(bindings('y := input.a[x] < 0', { input: '{"a":[1,2]}' }),
+    ['{"x":0,"y":false}', '{"x":1,"y":false}']);
+  assert.deepEqual(bindings('y := 0 > input.a[x]', { input: '{"a":[1,2]}' }),
+    ['{"x":0,"y":false}', '{"x":1,"y":false}']);
+  assert.deepEqual(bindings('y := input.a[x] + 1 == 5', { input: '{"a":[1,2]}' }),
+    ['{"x":0,"y":false}', '{"x":1,"y":false}']);
 });
 
 test('some in with patterns, handed to L024', () => {
