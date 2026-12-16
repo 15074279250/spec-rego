@@ -15,7 +15,16 @@ export function sameSegment(a, b) {
 }
 
 function refSegment(seg) {
-  return seg.kind === 'Scalar' ? { value: seg.value } : { name: seg.kind === 'Var' ? seg.name : null, term: seg };
+  if (seg.kind === 'Scalar') return { value: seg.value };
+  if (seg.kind === 'Var') return { name: seg.name, term: seg };
+  // A ref term (`data.test[input.k]`, an imported `input.k` rewritten to a ref) keeps its own
+  // text in OPA's note; a call term becomes a `__localN__` computed by the builtin.
+  if (seg.kind === 'Ref' && seg.path?.every((s) => s.kind === 'Scalar')) {
+    let name = seg.head.name;
+    for (const s of seg.path) name += refPathText([s.value]).slice('data'.length);
+    return { name, term: seg, refHead: seg.head.name };
+  }
+  return { name: null, term: seg };
 }
 
 
@@ -59,7 +68,7 @@ function dataPathText(term) {
 function originOf(term) {
   if (term?.kind === 'Ref' && term.head?.name === 'input') return { kind: 'input', text: term.text };
   if (term?.kind === 'Ref' && term.head?.name === 'data') return { kind: 'rule', text: dataPathText(term) };
-  if (term?.kind === 'Call') return { kind: 'builtin', text: term.fn?.head?.name };
+  if (term?.kind === 'Call' && term.target?.kind === 'builtin') return { kind: 'builtin', text: term.target.name };
   return null;
 }
 

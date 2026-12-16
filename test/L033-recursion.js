@@ -120,3 +120,21 @@ test('cause notes name the rule a value comes from, collections, and rewritten t
     recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local0__] could refer to data.test.p)'),
   ]);
 });
+
+test('cause notes keep ref terms and name the computing builtin', () => {
+  expectErrors(['package test\np := data.test[input.k]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[input.k] refers to data.test.p if input.k is "p")'),
+  ]);
+  expectErrors(['package test\np := data.test[data.x.k]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[data.x.k] refers to data.test.p if data.x.k is "p" (rule values aren\'t known at compile time))'),
+  ]);
+  expectErrors(['package test\np := data.test[concat("", ["p"])]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local0__] refers to data.test.p if __local0__ is "p" (__local0__ is computed by concat))'),
+  ]);
+  expectErrors(['package test\np := data.test[k] if { k := count([1]) }'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] could refer to data.test.p)'),
+  ]);
+  expectErrors(['package test\np := data.test[k] if { k := f(1) }\nf(x) := "p"'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p")'),
+  ]);
+});
