@@ -104,3 +104,19 @@ test('a cycle through a bound variable term is only possible, with its cause', (
   }));
   assert.equal(rows[0].expressions[0].value, 1);
 });
+
+test('cause notes name the rule a value comes from, collections, and rewritten terms', () => {
+  expectErrors(['package test\np := data.test[k] if { k := q }\nq := "p"'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p" (k comes from rule data.test.q, whose value isn\'t known at compile time))'),
+  ]);
+  expectErrors(['package test\np := data.test[k] if { k = ["p", "q"][_] }'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p" (k is one of ["p", "q"]))'),
+  ]);
+  // A variable the body binds only by equality still makes the head ref merely possible.
+  expectErrors(['package test\np := data.test[k] if { k == "p" }'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[k] refers to data.test.p if k is "p")'),
+  ]);
+  expectErrors(['package test\np := data.test[count([1])]'], [
+    recursive('rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[__local0__] could refer to data.test.p)'),
+  ]);
+});
